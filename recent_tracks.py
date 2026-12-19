@@ -1,13 +1,13 @@
 """Publish a minimal public feed; never replace a good feed with an API failure."""
 import json
-from html.parser import HTMLParser
-from datetime import datetime, timezone
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from datetime import timezone
+from urllib.parse import unquote_plus
 import os
 from pathlib import Path
 import sys
 import tempfile
-import subprocess
-import shutil
 import time
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -86,103 +86,75 @@ def make_feed(payload):
     return {'version': 1, 'user': 'rudrakabir', 'items': items[:5]}
 
 
-class Library(HTMLParser):
-    """Extract completed rows from the public library, never page scripts."""
-    def __init__(self):
-        super().__init__()
-        self.rows = []
-        self.row = self.column = None
-
-    def handle_starttag(self, tag, attrs):
-        fields = dict(attrs)
-        classes = (fields.get('class') or '').split()
-        if tag == 'tr':
-            self.row = {} if 'chartlist-row' in classes and 'chartlist-row--now-scrobbling' not in classes else None
-            self.column = None
-        if self.row is None:
-            return
-        if tag == 'td':
-            self.column = next((c[10:] for c in classes if c.startswith('chartlist-')), None)
-        elif tag == 'a' and self.column in ('name', 'artist', 'album'):
-            link = fields.get('href') or ''
-            if link.startswith('/music/'):
-                self.row[self.column] = fields.get('title') or ''
-                if self.column == 'name':
-                    self.row['url'] = 'https://www.last.fm' + link
-        elif tag == 'img' and self.column in ('image', 'cover'):
-            self.row['image'] = fields.get('src')
-        elif self.column == 'timestamp' and fields.get('title'):
-            self.row['date'] = fields['title']
-        if fields.get('data-timestamp'):
-            self.row['uts'] = fields['data-timestamp']
-
-    def handle_data(self, data):
-        if self.row is not None and self.column in ('name', 'artist', 'album') and data.strip():
-            if not self.row.get(self.column):
-                self.row[self.column] = data.strip()
-
-    def handle_endtag(self, tag):
-        if tag == 'td':
-            self.column = None
-        if tag == 'tr' and self.row is not None:
-            self.rows.append(self.row)
-            self.row = None
-
-    def payload(self):
-        tracks = []
-        for row in self.rows[:5]:
-            stamp = row.get('uts')
-            if not stamp:
-                for fmt in ('%d %b %Y, %H:%M', '%d %B %Y, %H:%M', '%d %b %Y, %H:%M:%S'):
-                    try:
-                        date = datetime.strptime(row.get('date', ''), fmt)
-                        stamp = str(int(date.replace(tzinfo=timezone.utc).timestamp()))
-                        break
-                    except ValueError:
-                        continue
-            if not stamp:
-                raise FeedError('Public library timestamp missing or changed')
-            tracks.append({'name': row.get('name'), 'artist': {'#text': row.get('artist')},
-                           'album': {'#text': row.get('album', '')}, 'url': row.get('url'),
-                           'date': {'uts': stamp}, 'image': [{'#text': row.get('image')}]})
-        if len(tracks) != 5:
-            raise FeedError('Public library missing completed rows; check visibility or markup')
-        return {'recenttracks': {'track': tracks}}
+def rss_payload(raw):
+    # Only accept public metadata for this account. Ignore HTML descriptions.
+    if len(raw) > 2000000 or b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():
+        raise FeedError('Unexpected RSS document')
+    try:
+        channel = ET.fromstring(raw.decode('utf-8-sig')).find('channel')
+    except (ET.ParseError, UnicodeError, ValueError):
+        raise FeedError('Invalid Last.fm RSS XML') from None
+    ns = '{https://www.last.fm/api}'
+    profile = 'https://www.last.fm/user/rudrakabir'
+    if channel is None or channel.findtext('link', '').strip().rstrip('/') not in (profile, profile + '/library'):
+        raise FeedError('Unexpected RSS account or channel')
+    if channel.findtext(ns + 'user', 'rudrakabir').strip() != 'rudrakabir':
+        raise FeedError('Wrong RSS user')
+    tracks = []
+    for item in channel.findall('item'):
+        date = item.findtext('pubDate')
+        if not date:  # currently playing
+            continue
+        try:
+            played = parsedate_to_datetime(date)
+            if played.tzinfo is None:
+                played = played.replace(tzinfo=timezone.utc)
+            stamp = int(played.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            raise FeedError('Invalid RSS play date') from None
+        if stamp > time.time() + 300:
+            raise FeedError('RSS play date in future')
+        link = item.findtext('link', '').strip()
+        artist = item.findtext(ns + 'artist', '').strip()
+        title = item.findtext(ns + 'track', '').strip()
+        if not title or not artist:
+            parts = urlsplit(link).path.split('/')
+            if len(parts) != 5 or parts[1] != 'music' or parts[3] != '_':
+                raise FeedError('Missing RSS artist or title')
+            artist, title = unquote_plus(parts[2]), unquote_plus(parts[4])
+        enclosure = item.find('enclosure')
+        image = enclosure.get('url') if enclosure is not None else None
+        if safe_url(image, {'lastfm-img.freetls.fastly.net'}):
+            image = image.replace('lastfm-img.', 'lastfm.', 1)
+        tracks.append({'name': title, 'artist': {'#text': artist},
+                       'album': {'#text': item.findtext(ns + 'album', '')},
+                       'url': link, 'date': {'uts': str(stamp)}, 'image': [{'#text': image}]})
+        if len(tracks) == 5:
+            break
+    return {'recenttracks': {'track': tracks}}
 
 
 AGENT = 'RudraKabirNow/2.0 (+https://rudrakabir.com/Now/)'
 
 
 def public_tracks():
-    """Read the same public library visitors see, in a clean browser profile."""
-    browser = shutil.which('google-chrome') or shutil.which('chromium')
-    if not browser:
-        raise FeedError('Chrome required for public library on this runner')
-    for attempt in range(2):
-        with tempfile.TemporaryDirectory() as profile:
-            try:
-                result = subprocess.run(
-                    [browser, '--headless', '--lang=en-US', '--disable-extensions',
-                     '--user-data-dir=' + profile, '--virtual-time-budget=10000', '--dump-dom',
-                     'https://www.last.fm/user/rudrakabir/library'],
-                    env={k: os.environ[k] for k in ('PATH', 'HOME', 'LANG') if k in os.environ},
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35)
-            except subprocess.TimeoutExpired:
-                if attempt:
-                    raise FeedError('Public library timed out twice') from None
-                time.sleep(3)
-                continue
-            if result.returncode:
-                raise FeedError('Chrome failed to load public library; check runner browser')
-            parser = Library()
-            page = result.stdout.decode('utf-8')
-            parser.feed(page)
-            if len(parser.rows) < 5:
-                if any(marker in page.lower() for marker in ('challenge-platform', 'captcha', 'just a moment', 'client challenge', 'fastly-challenge', 'verify you are human')):
-                    raise FeedError('Public library requires interactive verification')
-                print(f'Library rows: {len(parser.rows)}, table rows: {page.count("<tr")}, '
-                      f'chart markers: {page.count("chartlist")}, page bytes: {len(result.stdout)}')
-            return parser.payload()
+    # Independent, public RSS request. Do not pass any API credentials.
+    request = Request('https://lfm.xiffy.nl/rudrakabir', headers={'User-Agent': AGENT})
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=15) as response:
+                if urlsplit(response.url).hostname != 'lfm.xiffy.nl':
+                    raise FeedError('Unexpected RSS redirect')
+                return rss_payload(response.read(2000001))
+        except HTTPError as exc:
+            reason = f'Last.fm RSS HTTP {exc.code}'
+            if exc.code < 500 and exc.code != 408:
+                raise FeedError(reason + ': check feed availability on next run') from None
+        except (URLError, TimeoutError, HTTPException, ConnectionError):
+            reason = 'RSS network error'
+        if attempt == 2:
+            raise FeedError(reason)
+        time.sleep(2 ** (attempt + 1))
 
 
 def request_tracks(key):
@@ -206,7 +178,7 @@ def fetch_payload(key):
                 raise FeedError('Unexpected API error format')
             reason = f'Last.fm API error {code}'
             if code == 33:
-                print('Last.fm API error 33 (Pro required). Reading public library.')
+                print('Last.fm API error 33 (Pro required). Reading public RSS.')
                 return public_tracks()
             if code in (10, 26):
                 raise FeedError(reason + ': check LASTFM_API_KEY and app status')
@@ -227,7 +199,7 @@ def fetch_payload(key):
             else:
                 reason += ' (no recognized API error code)'
             if code == 33:
-                print('Last.fm API error 33 (Pro required). Reading public library.')
+                print('Last.fm API error 33 (Pro required). Reading public RSS.')
                 return public_tracks()
             if code in (10, 26):
                 raise FeedError(reason + ': check LASTFM_API_KEY and app status') from None
@@ -258,7 +230,7 @@ def refresh(path, key, fetcher=fetch_payload):
         except (ValueError, KeyError, IndexError, TypeError):
             previous = None
         if isinstance(previous, int) and feed['items'][0]['played_at'] + 59 < previous:
-            raise FeedError('Refusing an older library snapshot')
+            raise FeedError('Refusing an older snapshot')
     data = json.dumps(feed, ensure_ascii=False, indent=2) + '\n'
     path = Path(path)
     if path.exists() and path.read_text(encoding='utf-8') == data:
