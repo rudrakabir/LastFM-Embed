@@ -110,14 +110,26 @@ def fetch_payload(key):
                 delay = 30
         except HTTPError as exc:
             reason = f'Last.fm HTTP {exc.code}'
-            if exc.code in (401, 403):
+            # Only report known provider codes, never echoed text or request URLs.
+            try:
+                body = json.loads(exc.read(65536))
+                code = body.get('error') if isinstance(body, dict) else None
+            except (ValueError, OSError, HTTPException):
+                code = None
+            if type(code) is int and code in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 26, 29):
+                reason += f' (API error {code})'
+            else:
+                reason += ' (no recognized API error code)'
+            if code in (10, 26):
+                raise FeedError(reason + ': check LASTFM_API_KEY and app status') from None
+            if exc.code in (401, 403) and code != 29:
                 raise FeedError(reason + ': check app key and runner access') from None
-            if exc.code not in (408, 429) and exc.code < 500:
+            if code != 29 and exc.code not in (408, 429) and exc.code < 500:
                 raise FeedError(reason) from None
             retry = (exc.headers or {}).get('Retry-After', '')
             if retry.isdecimal() and len(retry) < 6:
                 delay = int(retry)
-            elif exc.code == 429:
+            elif exc.code == 429 or code == 29:
                 delay = 30
         except (URLError, TimeoutError, HTTPException, ConnectionError):
             reason = 'Last.fm network or timeout error'
