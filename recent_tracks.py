@@ -163,7 +163,7 @@ def public_tracks():
             try:
                 result = subprocess.run(
                     [browser, '--headless', '--lang=en-US', '--disable-extensions',
-                     '--user-data-dir=' + profile, '--dump-dom',
+                     '--user-data-dir=' + profile, '--virtual-time-budget=10000', '--dump-dom',
                      'https://www.last.fm/user/rudrakabir/library'],
                     env={k: os.environ[k] for k in ('PATH', 'HOME', 'LANG') if k in os.environ},
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35)
@@ -175,7 +175,13 @@ def public_tracks():
             if result.returncode:
                 raise FeedError('Chrome failed to load public library; check runner browser')
             parser = Library()
-            parser.feed(result.stdout.decode('utf-8'))
+            page = result.stdout.decode('utf-8')
+            parser.feed(page)
+            if len(parser.rows) < 5:
+                if any(marker in page.lower() for marker in ('challenge-platform', 'captcha', 'just a moment', 'client challenge', 'fastly-challenge', 'verify you are human')):
+                    raise FeedError('Public library requires interactive verification')
+                print(f'Library rows: {len(parser.rows)}, table rows: {page.count("<tr")}, '
+                      f'chart markers: {page.count("chartlist")}, page bytes: {len(result.stdout)}')
             return parser.payload()
 
 
