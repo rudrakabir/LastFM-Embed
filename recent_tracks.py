@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
+import shutil
 import time
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -151,29 +153,30 @@ class Library(HTMLParser):
 AGENT = 'RudraKabirNow/2.0 (+https://rudrakabir.com/Now/)'
 
 
-def public_tracks(path='/user/rudrakabir/library'):
-    request = Request('https://www.last.fm' + path,
-                      headers={'User-Agent': AGENT, 'Accept-Language': 'en-US,en;q=0.9', 'Accept': 'text/html,application/xhtml+xml'})
-    for attempt in range(3):
-        try:
-            with urlopen(request, timeout=15) as response:
-                if urlsplit(response.url).path.rstrip('/') != path:
-                    raise FeedError('Unexpected public library redirect')
-                parser = Library()
-                parser.feed(response.read(3000000).decode('utf-8'))
-                return parser.payload()
-        except HTTPError as exc:
-            if exc.code == 406 and path.endswith('/library'):
-                print('Library HTTP 406. Checking public profile.')
-                return public_tracks('/user/rudrakabir')
-            reason = f'Public Last.fm page HTTP {exc.code}'
-            if exc.code < 500 and exc.code != 408:
-                raise FeedError(reason + ': check public access or wait until next run') from None
-        except (URLError, TimeoutError, HTTPException, ConnectionError):
-            reason = 'Public library network error'
-        if attempt == 2:
-            raise FeedError(reason)
-        time.sleep(2 ** (attempt + 1))
+def public_tracks():
+    """Read the same public library visitors see, in a clean browser profile."""
+    browser = shutil.which('google-chrome') or shutil.which('chromium')
+    if not browser:
+        raise FeedError('Chrome required for public library on this runner')
+    for attempt in range(2):
+        with tempfile.TemporaryDirectory() as profile:
+            try:
+                result = subprocess.run(
+                    [browser, '--headless', '--lang=en-US', '--disable-extensions',
+                     '--user-data-dir=' + profile, '--dump-dom',
+                     'https://www.last.fm/user/rudrakabir/library'],
+                    env={k: os.environ[k] for k in ('PATH', 'HOME', 'LANG') if k in os.environ},
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=35)
+            except subprocess.TimeoutExpired:
+                if attempt:
+                    raise FeedError('Public library timed out twice') from None
+                time.sleep(3)
+                continue
+            if result.returncode:
+                raise FeedError('Chrome failed to load public library; check runner browser')
+            parser = Library()
+            parser.feed(result.stdout.decode('utf-8'))
+            return parser.payload()
 
 
 def request_tracks(key):
@@ -242,9 +245,7 @@ def fetch_payload(key):
 
 
 def refresh(path, key, fetcher=fetch_payload):
-    if not key or not key.strip():
-        raise FeedError('LASTFM_API_KEY is required')
-    feed = make_feed(fetcher(key))
+    feed = make_feed(fetcher(key) if key and key.strip() else public_tracks())
     if Path(path).exists():
         try:
             previous = json.loads(Path(path).read_text())['items'][0]['played_at']
