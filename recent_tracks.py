@@ -151,19 +151,22 @@ class Library(HTMLParser):
 AGENT = 'RudraKabirNow/2.0 (+https://rudrakabir.com/Now/)'
 
 
-def public_tracks():
-    request = Request('https://www.last.fm/user/rudrakabir/library',
-                      headers={'User-Agent': AGENT, 'Accept-Language': 'en'})
+def public_tracks(path='/user/rudrakabir/library'):
+    request = Request('https://www.last.fm' + path,
+                      headers={'User-Agent': AGENT, 'Accept-Language': 'en-US,en;q=0.9', 'Accept': 'text/html,application/xhtml+xml'})
     for attempt in range(3):
         try:
             with urlopen(request, timeout=15) as response:
-                if urlsplit(response.url).path.rstrip('/') != '/user/rudrakabir/library':
+                if urlsplit(response.url).path.rstrip('/') != path:
                     raise FeedError('Unexpected public library redirect')
                 parser = Library()
                 parser.feed(response.read(3000000).decode('utf-8'))
                 return parser.payload()
         except HTTPError as exc:
-            reason = f'Public library HTTP {exc.code}'
+            if exc.code == 406 and path.endswith('/library'):
+                print('Library HTTP 406. Checking public profile.')
+                return public_tracks('/user/rudrakabir')
+            reason = f'Public Last.fm page HTTP {exc.code}'
             if exc.code < 500 and exc.code != 408:
                 raise FeedError(reason + ': check public access or wait until next run') from None
         except (URLError, TimeoutError, HTTPException, ConnectionError):
