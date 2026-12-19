@@ -1,5 +1,7 @@
 """Publish a minimal public feed; never replace a good feed with an API failure."""
 import json
+from html.parser import HTMLParser
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import sys
@@ -82,11 +84,100 @@ def make_feed(payload):
     return {'version': 1, 'user': 'rudrakabir', 'items': items[:5]}
 
 
+class Library(HTMLParser):
+    """Extract completed rows from the public library, never page scripts."""
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.row = self.column = None
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        classes = (fields.get('class') or '').split()
+        if tag == 'tr':
+            self.row = {} if 'chartlist-row' in classes and 'chartlist-row--now-scrobbling' not in classes else None
+            self.column = None
+        if self.row is None:
+            return
+        if tag == 'td':
+            self.column = next((c[10:] for c in classes if c.startswith('chartlist-')), None)
+        elif tag == 'a' and self.column in ('name', 'artist', 'album'):
+            link = fields.get('href') or ''
+            if link.startswith('/music/'):
+                self.row[self.column] = fields.get('title') or ''
+                if self.column == 'name':
+                    self.row['url'] = 'https://www.last.fm' + link
+        elif tag == 'img' and self.column in ('image', 'cover'):
+            self.row['image'] = fields.get('src')
+        elif self.column == 'timestamp' and fields.get('title'):
+            self.row['date'] = fields['title']
+        if fields.get('data-timestamp'):
+            self.row['uts'] = fields['data-timestamp']
+
+    def handle_data(self, data):
+        if self.row is not None and self.column in ('name', 'artist', 'album') and data.strip():
+            if not self.row.get(self.column):
+                self.row[self.column] = data.strip()
+
+    def handle_endtag(self, tag):
+        if tag == 'td':
+            self.column = None
+        if tag == 'tr' and self.row is not None:
+            self.rows.append(self.row)
+            self.row = None
+
+    def payload(self):
+        tracks = []
+        for row in self.rows[:5]:
+            stamp = row.get('uts')
+            if not stamp:
+                for fmt in ('%d %b %Y, %H:%M', '%d %B %Y, %H:%M', '%d %b %Y, %H:%M:%S'):
+                    try:
+                        date = datetime.strptime(row.get('date', ''), fmt)
+                        stamp = str(int(date.replace(tzinfo=timezone.utc).timestamp()))
+                        break
+                    except ValueError:
+                        continue
+            if not stamp:
+                raise FeedError('Public library timestamp missing or changed')
+            tracks.append({'name': row.get('name'), 'artist': {'#text': row.get('artist')},
+                           'album': {'#text': row.get('album', '')}, 'url': row.get('url'),
+                           'date': {'uts': stamp}, 'image': [{'#text': row.get('image')}]})
+        if len(tracks) != 5:
+            raise FeedError('Public library missing completed rows; check visibility or markup')
+        return {'recenttracks': {'track': tracks}}
+
+
+AGENT = 'RudraKabirNow/2.0 (+https://rudrakabir.com/Now/)'
+
+
+def public_tracks():
+    request = Request('https://www.last.fm/user/rudrakabir/library',
+                      headers={'User-Agent': AGENT, 'Accept-Language': 'en'})
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=15) as response:
+                if urlsplit(response.url).path.rstrip('/') != '/user/rudrakabir/library':
+                    raise FeedError('Unexpected public library redirect')
+                parser = Library()
+                parser.feed(response.read(3000000).decode('utf-8'))
+                return parser.payload()
+        except HTTPError as exc:
+            reason = f'Public library HTTP {exc.code}'
+            if exc.code < 500 and exc.code != 408:
+                raise FeedError(reason + ': check public access or wait until next run') from None
+        except (URLError, TimeoutError, HTTPException, ConnectionError):
+            reason = 'Public library network error'
+        if attempt == 2:
+            raise FeedError(reason)
+        time.sleep(2 ** (attempt + 1))
+
+
 def request_tracks(key):
     query = urlencode(dict(method='user.getRecentTracks', user='rudrakabir',
                            api_key=key, format='json', limit=10))
     request = Request('https://ws.audioscrobbler.com/2.0/?' + query,
-                      headers={'User-Agent': 'LastFM-Embed/1.0'})
+                      headers={'User-Agent': AGENT})
     with urlopen(request, timeout=15) as response:
         return json.load(response)
 
@@ -102,6 +193,9 @@ def fetch_payload(key):
             if type(code) is not int or not 0 <= code <= 999:
                 raise FeedError('Unexpected API error format')
             reason = f'Last.fm API error {code}'
+            if code == 33:
+                print('Last.fm API error 33 (Pro required). Reading public library.')
+                return public_tracks()
             if code in (10, 26):
                 raise FeedError(reason + ': check LASTFM_API_KEY and app status')
             if code not in (11, 16, 29):
@@ -116,10 +210,13 @@ def fetch_payload(key):
                 code = body.get('error') if isinstance(body, dict) else None
             except (ValueError, OSError, HTTPException):
                 code = None
-            if type(code) is int and code in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 26, 29):
+            if type(code) is int and code in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 26, 29, 33):
                 reason += f' (API error {code})'
             else:
                 reason += ' (no recognized API error code)'
+            if code == 33:
+                print('Last.fm API error 33 (Pro required). Reading public library.')
+                return public_tracks()
             if code in (10, 26):
                 raise FeedError(reason + ': check LASTFM_API_KEY and app status') from None
             if exc.code in (401, 403) and code != 29:
@@ -145,6 +242,13 @@ def refresh(path, key, fetcher=fetch_payload):
     if not key or not key.strip():
         raise FeedError('LASTFM_API_KEY is required')
     feed = make_feed(fetcher(key))
+    if Path(path).exists():
+        try:
+            previous = json.loads(Path(path).read_text())['items'][0]['played_at']
+        except (ValueError, KeyError, IndexError, TypeError):
+            previous = None
+        if isinstance(previous, int) and feed['items'][0]['played_at'] + 59 < previous:
+            raise FeedError('Refusing an older library snapshot')
     data = json.dumps(feed, ensure_ascii=False, indent=2) + '\n'
     path = Path(path)
     if path.exists() and path.read_text(encoding='utf-8') == data:
