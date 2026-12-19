@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -79,17 +82,55 @@ def make_feed(payload):
     return {'version': 1, 'user': 'rudrakabir', 'items': items[:5]}
 
 
-def fetch_payload(key):
+def request_tracks(key):
     query = urlencode(dict(method='user.getRecentTracks', user='rudrakabir',
                            api_key=key, format='json', limit=10))
     request = Request('https://ws.audioscrobbler.com/2.0/?' + query,
                       headers={'User-Agent': 'LastFM-Embed/1.0'})
-    with urlopen(request, timeout=30) as response:
+    with urlopen(request, timeout=15) as response:
         return json.load(response)
 
 
+def fetch_payload(key):
+    for attempt in range(3):
+        delay = 2 ** (attempt + 1)
+        try:
+            payload = request_tracks(key.strip())
+            if not isinstance(payload, dict) or 'error' not in payload:
+                return payload
+            code = payload['error']
+            if type(code) is not int or not 0 <= code <= 999:
+                raise FeedError('Unexpected API error format')
+            reason = f'Last.fm API error {code}'
+            if code in (10, 26):
+                raise FeedError(reason + ': check LASTFM_API_KEY and app status')
+            if code not in (11, 16, 29):
+                raise FeedError(reason)
+            if code == 29:
+                delay = 30
+        except HTTPError as exc:
+            reason = f'Last.fm HTTP {exc.code}'
+            if exc.code in (401, 403):
+                raise FeedError(reason + ': check app key and runner access') from None
+            if exc.code not in (408, 429) and exc.code < 500:
+                raise FeedError(reason) from None
+            retry = (exc.headers or {}).get('Retry-After', '')
+            if retry.isdecimal() and len(retry) < 6:
+                delay = int(retry)
+            elif exc.code == 429:
+                delay = 30
+        except (URLError, TimeoutError, HTTPException, ConnectionError):
+            reason = 'Last.fm network or timeout error'
+        except (json.JSONDecodeError, UnicodeError):
+            reason = 'Last.fm returned invalid JSON'
+        if attempt == 2 or delay > 60:
+            raise FeedError(reason + ': retry on next run')
+        print(f'::warning::{reason}. Retry in {delay}s')
+        time.sleep(delay)
+
+
 def refresh(path, key, fetcher=fetch_payload):
-    if not key:
+    if not key or not key.strip():
         raise FeedError('LASTFM_API_KEY is required')
     feed = make_feed(fetcher(key))
     data = json.dumps(feed, ensure_ascii=False, indent=2) + '\n'
@@ -112,7 +153,11 @@ if __name__ == '__main__':
     try:
         changed = refresh('lastfm_data.json', os.environ.get('LASTFM_API_KEY'))
         print('Public feed updated.' if changed else 'Public feed unchanged.')
-    except Exception:
+    except FeedError as exc:
+        # FeedError messages are controlled locally, never raw provider data.
+        print(f'::error::{exc}. Last good feed retained.', file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
         # Never log HTTP exceptions: their URLs can contain the API key.
-        print('Last.fm refresh failed; last successful feed preserved.', file=sys.stderr)
+        print(f'::error::Last.fm refresh failed ({type(exc).__name__}). Last good feed retained.', file=sys.stderr)
         sys.exit(1)
